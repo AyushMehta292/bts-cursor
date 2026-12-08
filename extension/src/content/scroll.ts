@@ -70,5 +70,12 @@ chrome.runtime.onMessage.addListener((message: BgToContent, _sender, sendRespons
     return true;
   }
 
+  if (message.type === "USER_SIGNED_OUT") {
+    scrolling = false;
+    config = null;
+    sendResponse({ ok: true });
+    return true;
+  }
+
   return false;
 });

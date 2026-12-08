@@ -316,5 +316,14 @@ chrome.runtime.onMessage.addListener((message: BgToContent, _sender, sendRespons
     return true;
   }
 
+  if (message.type === "USER_SIGNED_OUT") {
+    runState = "stopped";
+    activeRunId = null;
+    progressIndex = 0;
+    typingPromise = null;
+    sendResponse({ ok: true });
+    return true;
+  }
+
   return false;
 });

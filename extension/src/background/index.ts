@@ -5,8 +5,15 @@ import {
   type PopupToBg,
 } from "../lib/messages";
 import { getSupabase } from "../lib/supabase";
+import {
+  registerDevice,
+  sendHeartbeat,
+  checkSessionValid,
+  getSessionId,
+} from "../lib/device";
 import type {
   Clip,
+  ClipsMetadata,
   ExtensionStatus,
   Mode,
   RunRequest,
@@ -15,8 +22,11 @@ import type {
 
 const IDLE_POLL_ALARM = "bypass-idle-poll";
 const ACTIVE_POLL_ALARM = "bypass-active-poll";
+const HEARTBEAT_ALARM = "bypass-heartbeat";
 const IDLE_POLL_MS = 5000;
 const ACTIVE_POLL_MS = 1000;
+const HEARTBEAT_MS = 60 * 60 * 1000;
+const FAST_POLL_MS = 1000;
 
 let mode: Mode = "idle";
 let activeRunId: string | null = null;
@@ -25,8 +35,13 @@ let lastError: string | null = null;
 let scrollSettings: UserSettings | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let activeTimer: ReturnType<typeof setInterval> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownStatus: string | null = null;
 let currentUserId: string | null = null;
+let deviceSessionId: string | null = null;
+let cachedClips: Clip[] = [];
+let cachedClipsVersion: number = 0;
+let portalFocused: boolean = false;
 
 interface OwnedRun {
   runId: string;
@@ -46,23 +61,21 @@ async function clearOwnedRun(): Promise<void> {
   await chrome.storage.local.remove("bypass_owned_run");
 }
 
-/**
- * Reset all per-user state. Called on logout, auth change, or when a
- * different user logs in without explicit logout. This ensures the next
- * user never sees the previous user's state.
- */
-async function resetUserState() {
-  // Stop any active typing in the content script
-  if (activeTabId != null && (mode === "typing" || mode === "paused")) {
-    await sendToTab(activeTabId, { type: "TYPING_STOP" });
+async function notifyAllTabsSignOut(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({});
+    const message: BgToContent = { type: "USER_SIGNED_OUT" };
+    await Promise.all(
+      tabs
+        .filter((tab) => tab.id && !tab.url?.startsWith("chrome://") && !tab.url?.startsWith("chrome-extension://"))
+        .map((tab) => sendToTab(tab.id!, message).catch(() => {}))
+    );
+  } catch {
+    // Ignore errors
   }
-  
-  // Stop any active scrolling
-  if (activeTabId != null && mode === "scrolling") {
-    await sendToTab(activeTabId, { type: "SCROLL_STOP" });
-  }
-  
-  // Reset module-level state
+}
+
+async function wipeAllUserData(): Promise<void> {
   mode = "idle";
   activeRunId = null;
   activeTabId = null;
@@ -70,13 +83,35 @@ async function resetUserState() {
   scrollSettings = null;
   lastKnownStatus = null;
   currentUserId = null;
+  deviceSessionId = null;
+  cachedClips = [];
+  cachedClipsVersion = 0;
+  portalFocused = false;
   
-  // Stop active polling
   stopActivePolling();
+  stopHeartbeat();
   
-  // Clear all per-user data from chrome.storage.local
-  await chrome.storage.local.remove("bypass_status");
-  await clearOwnedRun();
+  await chrome.storage.local.remove([
+    "bypass_status",
+    "bypass_owned_run",
+    "bypass_device_session",
+    "bypass_cached_clips",
+    "bypass_clips_version",
+  ]);
+  
+  await notifyAllTabsSignOut();
+}
+
+async function resetUserState() {
+  if (activeTabId != null && (mode === "typing" || mode === "paused")) {
+    await sendToTab(activeTabId, { type: "TYPING_STOP" });
+  }
+  
+  if (activeTabId != null && mode === "scrolling") {
+    await sendToTab(activeTabId, { type: "SCROLL_STOP" });
+  }
+  
+  await wipeAllUserData();
 }
 
 async function publishStatus() {
@@ -94,9 +129,6 @@ async function getStatus(): Promise<ExtensionStatus> {
     } = await supabase.auth.getSession();
     signedIn = !!session;
     if (session) {
-      // Username is just for display - a missing profile row (e.g. an
-      // account created before this table existed) should not make the
-      // popup think you're signed out.
       const { data: profile } = await supabase
         .from("profiles")
         .select("username")
@@ -119,11 +151,6 @@ async function getActiveTabId(): Promise<number | null> {
   return tab.id;
 }
 
-// Manifest-declared content scripts only get injected into tabs that
-// load/reload *after* the extension itself was loaded/reloaded - a tab
-// that was already open won't have them. This reads the real (post-build)
-// file names from the runtime manifest and injects them on demand, so a
-// stale tab self-heals instead of silently doing nothing.
 async function ensureContentScriptInjected(tabId: number): Promise<boolean> {
   try {
     const manifest = chrome.runtime.getManifest();
@@ -226,23 +253,28 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
     return;
   }
 
-  // Store locally that this browser owns this run
   await setOwnedRun(run.id, userId);
 
-  const { data: clip, error: clipError } = await supabase
-    .from("clips")
-    .select("*")
-    .eq("id", run.clip_id)
-    .single();
+  const clip = cachedClips.find((c) => c.id === run.clip_id);
+  let clipData = clip;
+  
+  if (!clipData) {
+    const { data: fetchedClip, error: clipError } = await supabase
+      .from("clips")
+      .select("*")
+      .eq("id", run.clip_id)
+      .single();
 
-  if (clipError || !clip) {
-    await markRun(run.id, {
-      status: "failed",
-      completed_at: new Date().toISOString(),
-    });
-    lastError = clipError?.message ?? "Clip not found";
-    await publishStatus();
-    return;
+    if (clipError || !fetchedClip) {
+      await markRun(run.id, {
+        status: "failed",
+        completed_at: new Date().toISOString(),
+      });
+      lastError = clipError?.message ?? "Clip not found";
+      await publishStatus();
+      return;
+    }
+    clipData = fetchedClip as Clip;
   }
 
   const tabId = await getActiveTabId();
@@ -261,7 +293,6 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
   activeRunId = run.id;
   lastError = null;
 
-  // Portal may have paused/cancelled between claim and start.
   const { data: latest } = await supabase
     .from("run_requests")
     .select("status, progress_index")
@@ -286,10 +317,6 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
   }
   await publishStatus();
 
-  const typedClip = clip as Clip;
-  
-  // Final status check right before starting - closes the race window
-  // between claim and typing start where user might have cancelled
   const { data: finalCheck } = await supabase
     .from("run_requests")
     .select("status")
@@ -308,10 +335,10 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
     type: "TYPING_START",
     payload: {
       runId: run.id,
-      content: typedClip.content,
-      minWpm: typedClip.min_wpm,
-      maxWpm: typedClip.max_wpm,
-      mistakesEnabled: typedClip.mistakes_enabled,
+      content: clipData.content,
+      minWpm: clipData.min_wpm,
+      maxWpm: clipData.max_wpm,
+      mistakesEnabled: clipData.mistakes_enabled,
       startIndex: latest?.progress_index ?? run.progress_index ?? 0,
     },
   });
@@ -396,14 +423,51 @@ async function finishRun(
   }
 }
 
+async function fetchClipsIfChanged(): Promise<void> {
+  if (!currentUserId) return;
+  
+  const supabase = getSupabase();
+  
+  const { data: metadata } = await supabase.rpc("user_clips_metadata", {
+    p_user_id: currentUserId,
+  });
+  
+  if (!metadata || (metadata as ClipsMetadata).max_version <= cachedClipsVersion) {
+    return;
+  }
+  
+  const { data: clips } = await supabase
+    .from("clips")
+    .select("*")
+    .order("created_at", { ascending: false });
+  
+  if (clips) {
+    cachedClips = clips as Clip[];
+    cachedClipsVersion = (metadata as ClipsMetadata).max_version;
+    await chrome.storage.local.set({
+      bypass_cached_clips: cachedClips,
+      bypass_clips_version: cachedClipsVersion,
+    });
+  }
+}
+
 async function pollIdle() {
   try {
     const supabase = getSupabase();
     const {
       data: { session },
+      error: sessionError,
     } = await supabase.auth.getSession();
+    
+    if (sessionError?.status === 401 || sessionError?.message?.includes("401")) {
+      if (currentUserId !== null) {
+        await resetUserState();
+      }
+      await publishStatus();
+      return;
+    }
+    
     if (!session) {
-      // User logged out or session expired - reset state if we had a user
       if (currentUserId !== null) {
         await resetUserState();
       }
@@ -411,11 +475,24 @@ async function pollIdle() {
       return;
     }
 
-    // Detect if a different user logged in without explicit logout
     if (currentUserId !== null && currentUserId !== session.user.id) {
       await resetUserState();
     }
     currentUserId = session.user.id;
+
+    if (!deviceSessionId) {
+      const deviceSession = await registerDevice(session.user.id);
+      if (deviceSession) {
+        deviceSessionId = deviceSession.id;
+      }
+    } else {
+      const isValid = await checkSessionValid();
+      if (!isValid) {
+        await resetUserState();
+        await publishStatus();
+        return;
+      }
+    }
 
     const { data: settings } = await supabase
       .from("user_settings")
@@ -424,29 +501,35 @@ async function pollIdle() {
       .maybeSingle();
     scrollSettings = (settings as UserSettings | null) ?? null;
 
+    await fetchClipsIfChanged();
+
     if (mode === "typing" || mode === "paused") {
       return;
     }
 
-    const { data: pending } = await supabase
+    const sessionId = await getSessionId();
+    
+    let pendingQuery = supabase
       .from("run_requests")
       .select("*")
       .eq("user_id", session.user.id)
       .eq("status", "pending")
       .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    
+    if (sessionId) {
+      pendingQuery = pendingQuery.or(`target_device_id.is.null,target_device_id.eq.${sessionId}`);
+    }
+    
+    const { data: pending } = await pendingQuery.maybeSingle();
 
     if (pending) {
       await claimAndStartRun(pending as RunRequest, session.user.id);
       return;
     }
 
-    // Resume a run that THIS browser owns after service worker restart.
-    // We only resume runs we claimed locally - never take over runs from other browsers.
     const ownedRun = await getOwnedRun();
     if (ownedRun && ownedRun.userId === session.user.id && !activeRunId) {
-      // Verify the run still exists and is in a resumable state
       const { data: run } = await supabase
         .from("run_requests")
         .select("*")
@@ -456,7 +539,6 @@ async function pollIdle() {
         .maybeSingle();
 
       if (run) {
-        // This browser owns this run - resume it after service worker restart
         const typedRun = run as RunRequest;
         activeRunId = typedRun.id;
         mode = typedRun.status === "paused" ? "paused" : "typing";
@@ -466,21 +548,29 @@ async function pollIdle() {
         const tabId = await getActiveTabId();
         if (tabId != null) {
           activeTabId = tabId;
-          const { data: clip } = await supabase
-            .from("clips")
-            .select("*")
-            .eq("id", typedRun.clip_id)
-            .single();
-          if (clip) {
-            const typedClip = clip as Clip;
+          const clip = cachedClips.find((c) => c.id === typedRun.clip_id);
+          let clipData = clip;
+          
+          if (!clipData) {
+            const { data: fetchedClip } = await supabase
+              .from("clips")
+              .select("*")
+              .eq("id", typedRun.clip_id)
+              .single();
+            if (fetchedClip) {
+              clipData = fetchedClip as Clip;
+            }
+          }
+          
+          if (clipData) {
             await sendToTabRobust(tabId, {
               type: "TYPING_START",
               payload: {
                 runId: typedRun.id,
-                content: typedClip.content,
-                minWpm: typedClip.min_wpm,
-                maxWpm: typedClip.max_wpm,
-                mistakesEnabled: typedClip.mistakes_enabled,
+                content: clipData.content,
+                minWpm: clipData.min_wpm,
+                maxWpm: clipData.max_wpm,
+                mistakesEnabled: clipData.mistakes_enabled,
                 startIndex: typedRun.progress_index ?? 0,
               },
             });
@@ -492,7 +582,6 @@ async function pollIdle() {
         startActivePolling();
         return;
       } else {
-        // Run no longer exists or finished - clear local ownership
         await clearOwnedRun();
       }
     }
@@ -537,8 +626,8 @@ async function pollActive() {
 function startIdlePolling() {
   if (idleTimer) return;
   void pollIdle();
-  idleTimer = setInterval(() => void pollIdle(), IDLE_POLL_MS);
-  // Chrome clamps alarms to >= 30s; used only as a service-worker wake backstop.
+  const interval = portalFocused ? FAST_POLL_MS : IDLE_POLL_MS;
+  idleTimer = setInterval(() => void pollIdle(), interval);
   void chrome.alarms.create(IDLE_POLL_ALARM, { periodInMinutes: 0.5 });
 }
 
@@ -557,17 +646,35 @@ function stopActivePolling() {
   void chrome.alarms.clear(ACTIVE_POLL_ALARM);
 }
 
+function startHeartbeat() {
+  if (heartbeatTimer) return;
+  void sendHeartbeat();
+  heartbeatTimer = setInterval(() => void sendHeartbeat(), HEARTBEAT_MS);
+  void chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 30 });
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  void chrome.alarms.clear(HEARTBEAT_ALARM);
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   startIdlePolling();
+  startHeartbeat();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   startIdlePolling();
+  startHeartbeat();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === IDLE_POLL_ALARM) void pollIdle();
   if (alarm.name === ACTIVE_POLL_ALARM) void pollActive();
+  if (alarm.name === HEARTBEAT_ALARM) void sendHeartbeat();
 });
 
 chrome.tabs.onActivated.addListener(() => {
@@ -584,7 +691,6 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message.type === "AUTH_CHANGED") {
-      // Reset all state before checking for new user
       void resetUserState().then(() => pollIdle().then(() => getStatus().then(sendResponse)));
       return true;
     }
@@ -617,4 +723,5 @@ chrome.runtime.onMessage.addListener(
 );
 
 startIdlePolling();
+startHeartbeat();
 void publishStatus();

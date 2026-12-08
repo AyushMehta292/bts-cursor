@@ -6,6 +6,7 @@ export type Clip = {
   min_wpm: number;
   max_wpm: number;
   mistakes_enabled: boolean;
+  version: number;
 };
 
 export type RunStatus =
@@ -27,6 +28,27 @@ export type RunRequest = {
   claimed_at: string | null;
   completed_at: string | null;
   updated_at: string;
+  target_device_id: string | null;
+  ack_seq: number | null;
+};
+
+export type DeviceSession = {
+  id: string;
+  user_id: string;
+  device_id: string;
+  device_name: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  ack_seq: number;
+};
+
+export type ClipsMetadata = {
+  clip_count: number;
+  total_bytes: number;
+  max_version: number;
+  last_updated: string | null;
 };
 
 export type UserSettings = {

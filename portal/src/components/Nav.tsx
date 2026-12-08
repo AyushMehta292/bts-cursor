@@ -52,6 +52,9 @@ export function Nav() {
             <Link href="/clips" className={linkClass("/clips")}>
               Clips
             </Link>
+            <Link href="/devices" className={linkClass("/devices")}>
+              Devices
+            </Link>
             <Link href="/settings" className={linkClass("/settings")}>
               Settings
             </Link>

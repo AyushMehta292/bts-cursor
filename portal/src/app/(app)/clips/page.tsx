@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { ClipCard } from "@/components/ClipCard";
 import { ClipForm, type ClipFormValues } from "@/components/ClipForm";
+import { NoDeviceBanner } from "@/components/NoDeviceBanner";
 import { createClient } from "@/lib/supabase/client";
 import type { Clip } from "@/lib/types";
 
@@ -88,6 +89,8 @@ export default function ClipsPage() {
           {showCreate ? "Close" : "New clip"}
         </button>
       </div>
+
+      <NoDeviceBanner />
 
       {showCreate && (
         <div className="mb-6 rounded-xl border border-border bg-card p-5 shadow-sm">

@@ -1,0 +1,87 @@
+# Database Migrations
+
+This directory contains SQL migrations that must be applied to the Supabase project.
+
+## Migration Files
+
+### 20261208_001_device_sessions.sql
+
+Creates the device session infrastructure:
+- `device_sessions` table for tracking extension installs
+- Adds `target_device_id` and `ack_seq` columns to `run_requests`
+- Functions for session heartbeat (throttled to 1 write/hour) and expiry
+
+### 20261208_002_clip_limits.sql
+
+Adds per-user clip limits:
+- 500 clips maximum per user
+- 5 MB total clip content per user
+- Trigger-based enforcement (not just UI validation)
+- `version` column on clips for change detection
+
+## How to Apply
+
+1. Go to your Supabase Dashboard
+2. Navigate to SQL Editor
+3. Paste the contents of each migration file **in order**
+4. Execute each migration
+
+**Do NOT run these against production without testing on a preview/staging database first.**
+
+## Backward Compatibility
+
+All migrations are designed to be additive and backward compatible:
+- Use `IF NOT EXISTS` for all CREATE statements
+- Use `ADD COLUMN IF NOT EXISTS` for all ALTER TABLE statements
+- No DROP or RENAME statements
+- Existing extension versions will continue to work:
+  - NULL `target_device_id` means "any device" (legacy behavior)
+  - NULL `expires_at` is treated as `created_at + 30 days`
+
+## Supabase Auth Rate Limits and Protections
+
+Supabase Auth provides built-in protections that this application relies on:
+
+### Rate Limiting
+
+- **Sign-up**: 5 requests per hour per email (configurable in Supabase Dashboard)
+- **Sign-in**: 60 requests per hour per IP (default)
+- **Password reset**: 60 requests per hour per email
+- **Token refresh**: No explicit limit, but requires valid session
+
+These limits are enforced at the Supabase Auth level and apply automatically.
+
+### User Enumeration Protection
+
+Supabase Auth has built-in enumeration protection:
+- Failed sign-in with non-existent email returns the same error as wrong password
+- Sign-up with existing email sends a "confirm your email" message rather than "email exists"
+- Our custom `username@bypass.local` email pattern provides additional protection since:
+  - Usernames are only 3-20 chars, lowercase alphanumeric + underscore
+  - The `@bypass.local` domain is never exposed to users
+  - Login errors show "Invalid username or password" not "User not found"
+
+### Password Hashing
+
+- Supabase Auth uses bcrypt for password hashing (not scrypt)
+- Minimum password length: 6 characters (configurable)
+- No additional hashing needed in application code
+
+### What's Not Covered (and doesn't need to be)
+
+- **Custom endpoint rate limiting**: The app has no custom server endpoints; all data access goes through Supabase's PostgREST which has its own rate limits
+- **Brute force IP blocking**: Handled by Supabase infrastructure
+- **CAPTCHA**: Can be enabled in Supabase Dashboard if needed
+
+## Session Expiry Implementation
+
+Device sessions expire after 30 days of inactivity using a sliding window:
+
+1. `expires_at` is set to `now() + 30 days` on session creation
+2. The `device_session_heartbeat()` function extends `expires_at` by 30 days on each call
+3. Heartbeat writes are throttled to once per hour to reduce database load
+4. `prune_expired_device_sessions()` can be called periodically (e.g., via pg_cron) to clean up
+
+For backward compatibility:
+- NULL `expires_at` is treated as `created_at + 30 days`
+- The `device_session_effective_expires_at()` function handles this calculation

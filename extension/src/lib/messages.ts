@@ -6,7 +6,8 @@ export type BgToContent =
   | { type: "TYPING_RESUME" }
   | { type: "TYPING_STOP" }
   | { type: "SCROLL_START"; payload: ScrollStartPayload }
-  | { type: "SCROLL_STOP" };
+  | { type: "SCROLL_STOP" }
+  | { type: "USER_SIGNED_OUT" };
 
 export type ContentToBg =
   | { type: "TYPING_PROGRESS"; runId: string; progressIndex: number }

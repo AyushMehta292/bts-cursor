@@ -9,6 +9,8 @@ import {
   type RunStatus,
 } from "@/lib/types";
 import { ClipForm, type ClipFormValues } from "./ClipForm";
+import { DevicePicker } from "./DevicePicker";
+import { useDevices } from "@/lib/hooks/useDevices";
 
 type Props = {
   clip: Clip;
@@ -48,6 +50,8 @@ export function ClipCard({ clip, onChanged }: Props) {
   const [confirmStop, setConfirmStop] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const { devices, onlineDevices, defaultDevice } = useDevices();
 
   useEffect(() => {
     let cancelled = false;
@@ -114,6 +118,9 @@ export function ClipCard({ clip, onChanged }: Props) {
       setError("Not signed in.");
       return;
     }
+    
+    const targetDevice = selectedDeviceId ?? defaultDevice?.id ?? null;
+    
     const { data, error: insertError } = await supabase
       .from("run_requests")
       .insert({
@@ -121,6 +128,7 @@ export function ClipCard({ clip, onChanged }: Props) {
         clip_id: clip.id,
         status: "pending",
         progress_index: 0,
+        target_device_id: targetDevice,
       })
       .select("*")
       .single();
@@ -288,11 +296,25 @@ export function ClipCard({ clip, onChanged }: Props) {
         </div>
       </div>
 
+      {!isActive && (
+        <div className="mt-4">
+          <label className="mb-1 block text-xs font-medium text-muted">
+            Target device
+          </label>
+          <DevicePicker
+            devices={devices}
+            selectedDeviceId={selectedDeviceId}
+            onSelect={setSelectedDeviceId}
+            disabled={busy}
+          />
+        </div>
+      )}
+
       <div className="mt-4 flex items-center gap-2">
         {!isActive ? (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || onlineDevices.length === 0}
             onClick={handleRun}
             className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-60"
           >
