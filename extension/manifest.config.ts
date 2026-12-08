@@ -22,7 +22,7 @@ export default defineManifest({
       all_frames: false,
     },
     {
-      matches: ["https://bypass.build/*", "http://localhost:3000/*"],
+      matches: ["https://bts-cursor.vercel.app/*"],
       js: ["src/content/portal.ts"],
       run_at: "document_start",
       all_frames: false,
