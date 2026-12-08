@@ -3,9 +3,9 @@
 import { useDevices } from "@/lib/hooks/useDevices";
 
 export function NoDeviceBanner() {
-  const { hasOnlineDevice, loading } = useDevices();
+  const { hasOnlineDevice, loading, isLegacyMode } = useDevices();
 
-  if (loading || hasOnlineDevice) {
+  if (loading || hasOnlineDevice || isLegacyMode) {
     return null;
   }
 

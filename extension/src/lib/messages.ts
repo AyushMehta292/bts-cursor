@@ -13,7 +13,8 @@ export type ContentToBg =
   | { type: "TYPING_PROGRESS"; runId: string; progressIndex: number }
   | { type: "TYPING_DONE"; runId: string; progressIndex: number }
   | { type: "TYPING_FAILED"; runId: string; error: string }
-  | { type: "SCROLL_STOPPED" };
+  | { type: "SCROLL_STOPPED" }
+  | { type: "PORTAL_FOCUS_CHANGED"; focused: boolean };
 
 export type PopupToBg =
   | { type: "GET_STATUS" }

@@ -235,17 +235,28 @@ async function markRun(
 
 async function claimAndStartRun(run: RunRequest, userId: string) {
   const supabase = getSupabase();
+  const sessionId = await getSessionId();
 
   await stopScrolling();
 
-  const { data: claimed, error: claimError } = await supabase
+  let claimQuery = supabase
     .from("run_requests")
     .update({
       status: "claimed",
       claimed_at: new Date().toISOString(),
+      claimed_by_device: sessionId,
     })
     .eq("id", run.id)
-    .eq("status", "pending")
+    .eq("status", "pending");
+  
+  if (run.target_device_id) {
+    if (sessionId !== run.target_device_id) {
+      return;
+    }
+    claimQuery = claimQuery.eq("target_device_id", sessionId);
+  }
+  
+  const { data: claimed, error: claimError } = await claimQuery
     .select("*")
     .maybeSingle();
 
@@ -714,6 +725,17 @@ chrome.runtime.onMessage.addListener(
       if (mode === "scrolling") {
         mode = "idle";
         void publishStatus();
+      }
+      return false;
+    }
+
+    if (message.type === "PORTAL_FOCUS_CHANGED") {
+      const wasPortalFocused = portalFocused;
+      portalFocused = message.focused;
+      if (wasPortalFocused !== portalFocused && mode === "idle" && idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+        startIdlePolling();
       }
       return false;
     }

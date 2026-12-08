@@ -72,9 +72,13 @@ CREATE POLICY "device_sessions_delete_own"
 -- ---------------------------------------------------------------------------
 -- Add device targeting to run_requests
 -- NULL target_device_id means "any device" (legacy behavior)
+-- claimed_by_device tracks which device claimed the run
 -- ---------------------------------------------------------------------------
 ALTER TABLE public.run_requests
   ADD COLUMN IF NOT EXISTS target_device_id uuid REFERENCES public.device_sessions (id) ON DELETE SET NULL;
+
+ALTER TABLE public.run_requests
+  ADD COLUMN IF NOT EXISTS claimed_by_device uuid REFERENCES public.device_sessions (id) ON DELETE SET NULL;
 
 ALTER TABLE public.run_requests
   ADD COLUMN IF NOT EXISTS ack_seq bigint;
@@ -186,5 +190,158 @@ BEGIN
   SELECT count(*) INTO v_count FROM deleted;
   
   RETURN v_count;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Trigger to enforce targeted run claims
+-- If a run has target_device_id set, only that device can claim it.
+-- Old extensions (without claimed_by_device) will fail to claim targeted runs.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.enforce_targeted_run_claim()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- Only check when transitioning from pending to claimed
+  IF OLD.status = 'pending' AND NEW.status = 'claimed' THEN
+    -- If run is targeted to a specific device
+    IF OLD.target_device_id IS NOT NULL THEN
+      -- claimed_by_device must match target_device_id
+      IF NEW.claimed_by_device IS NULL OR NEW.claimed_by_device != OLD.target_device_id THEN
+        RAISE EXCEPTION 'Targeted run can only be claimed by its target device'
+          USING ERRCODE = 'check_violation';
+      END IF;
+      
+      -- Check the claiming device is not revoked
+      IF EXISTS (
+        SELECT 1 FROM device_sessions
+        WHERE id = NEW.claimed_by_device
+          AND revoked_at IS NOT NULL
+      ) THEN
+        RAISE EXCEPTION 'Revoked device cannot claim runs'
+          USING ERRCODE = 'check_violation';
+      END IF;
+    END IF;
+  END IF;
+  
+  -- Block revoked devices from any run_request updates
+  IF NEW.claimed_by_device IS NOT NULL AND EXISTS (
+    SELECT 1 FROM device_sessions
+    WHERE id = NEW.claimed_by_device
+      AND revoked_at IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'Revoked device cannot update runs'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS run_requests_enforce_targeted_claim ON public.run_requests;
+CREATE TRIGGER run_requests_enforce_targeted_claim
+  BEFORE UPDATE ON public.run_requests
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_targeted_run_claim();
+
+-- ---------------------------------------------------------------------------
+-- Function to acknowledge a run was delivered to its target device
+-- Increments ack_seq on the device session and sets it on the run
+-- Returns the new ack_seq or NULL if the run wasn't for this device
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.acknowledge_run_delivery(
+  p_run_id uuid,
+  p_device_session_id uuid
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_run run_requests%ROWTYPE;
+  v_device device_sessions%ROWTYPE;
+  v_new_ack_seq bigint;
+BEGIN
+  -- Get the run
+  SELECT * INTO v_run
+  FROM run_requests
+  WHERE id = p_run_id
+    AND user_id = auth.uid();
+  
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  
+  -- Check if this is the right device
+  IF v_run.claimed_by_device != p_device_session_id THEN
+    RETURN NULL;
+  END IF;
+  
+  -- Get the device session
+  SELECT * INTO v_device
+  FROM device_sessions
+  WHERE id = p_device_session_id
+    AND user_id = auth.uid();
+  
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  
+  -- Increment ack_seq
+  v_new_ack_seq := v_device.ack_seq + 1;
+  
+  UPDATE device_sessions
+  SET ack_seq = v_new_ack_seq
+  WHERE id = p_device_session_id;
+  
+  UPDATE run_requests
+  SET ack_seq = v_new_ack_seq
+  WHERE id = p_run_id;
+  
+  RETURN v_new_ack_seq;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Function to check run delivery status
+-- Returns 'delivered' if claimed by target, 'expired' if past timeout, 'pending' otherwise
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.get_run_delivery_status(
+  p_run_id uuid,
+  p_timeout_seconds integer DEFAULT 30
+)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_run run_requests%ROWTYPE;
+BEGIN
+  SELECT * INTO v_run
+  FROM run_requests
+  WHERE id = p_run_id
+    AND user_id = auth.uid();
+  
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  
+  -- If run was claimed
+  IF v_run.status IN ('claimed', 'running', 'paused', 'completed', 'cancelled', 'failed') THEN
+    -- If targeted and claimed by the right device
+    IF v_run.target_device_id IS NULL OR v_run.claimed_by_device = v_run.target_device_id THEN
+      RETURN 'delivered';
+    END IF;
+  END IF;
+  
+  -- If still pending and past timeout
+  IF v_run.status = 'pending' AND v_run.created_at < now() - (p_timeout_seconds || ' seconds')::interval THEN
+    RETURN 'expired';
+  END IF;
+  
+  RETURN 'pending';
 END;
 $$;

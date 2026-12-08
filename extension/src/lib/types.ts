@@ -29,6 +29,7 @@ export type RunRequest = {
   completed_at: string | null;
   updated_at: string;
   target_device_id: string | null;
+  claimed_by_device: string | null;
   ack_seq: number | null;
 };
 

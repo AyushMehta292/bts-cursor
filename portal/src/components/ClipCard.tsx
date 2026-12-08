@@ -51,7 +51,7 @@ export function ClipCard({ clip, onChanged }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const { devices, onlineDevices, defaultDevice } = useDevices();
+  const { devices, onlineDevices, defaultDevice, isLegacyMode } = useDevices();
 
   useEffect(() => {
     let cancelled = false;
@@ -119,17 +119,22 @@ export function ClipCard({ clip, onChanged }: Props) {
       return;
     }
     
-    const targetDevice = selectedDeviceId ?? defaultDevice?.id ?? null;
+    const targetDevice = isLegacyMode ? null : (selectedDeviceId ?? defaultDevice?.id ?? null);
+    
+    const insertData: Record<string, unknown> = {
+      user_id: user.id,
+      clip_id: clip.id,
+      status: "pending",
+      progress_index: 0,
+    };
+    
+    if (!isLegacyMode && targetDevice) {
+      insertData.target_device_id = targetDevice;
+    }
     
     const { data, error: insertError } = await supabase
       .from("run_requests")
-      .insert({
-        user_id: user.id,
-        clip_id: clip.id,
-        status: "pending",
-        progress_index: 0,
-        target_device_id: targetDevice,
-      })
+      .insert(insertData)
       .select("*")
       .single();
     setBusy(false);
@@ -296,7 +301,7 @@ export function ClipCard({ clip, onChanged }: Props) {
         </div>
       </div>
 
-      {!isActive && (
+      {!isActive && !isLegacyMode && (
         <div className="mt-4">
           <label className="mb-1 block text-xs font-medium text-muted">
             Target device
@@ -314,7 +319,7 @@ export function ClipCard({ clip, onChanged }: Props) {
         {!isActive ? (
           <button
             type="button"
-            disabled={busy || onlineDevices.length === 0}
+            disabled={busy || (!isLegacyMode && onlineDevices.length === 0)}
             onClick={handleRun}
             className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-60"
           >

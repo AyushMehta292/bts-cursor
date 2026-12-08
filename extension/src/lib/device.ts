@@ -53,95 +53,128 @@ async function setStoredSession(session: DeviceSession | null): Promise<void> {
 }
 
 export async function registerDevice(userId: string): Promise<DeviceSession | null> {
-  const supabase = getSupabase();
-  const deviceId = await getDeviceId();
-  const deviceName = getDefaultDeviceName();
-  
-  const { data: existing } = await supabase
-    .from("device_sessions")
-    .select("*")
-    .eq("user_id", userId)
-    .eq("device_id", deviceId)
-    .is("revoked_at", null)
-    .maybeSingle();
-  
-  if (existing) {
-    const session = existing as DeviceSession;
+  try {
+    const supabase = getSupabase();
+    const deviceId = await getDeviceId();
+    const deviceName = getDefaultDeviceName();
+    
+    const { data: existing, error: existingError } = await supabase
+      .from("device_sessions")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("device_id", deviceId)
+      .is("revoked_at", null)
+      .maybeSingle();
+    
+    if (existingError) {
+      if (existingError.code === "42P01" || existingError.message?.includes("does not exist")) {
+        return null;
+      }
+      console.error("Failed to check existing device:", existingError);
+      return null;
+    }
+    
+    if (existing) {
+      const session = existing as DeviceSession;
+      await setStoredSession(session);
+      return session;
+    }
+    
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    
+    const { data: newSession, error } = await supabase
+      .from("device_sessions")
+      .insert({
+        user_id: userId,
+        device_id: deviceId,
+        device_name: deviceName,
+        expires_at: expiresAt.toISOString(),
+      })
+      .select("*")
+      .single();
+    
+    if (error || !newSession) {
+      console.error("Failed to register device:", error);
+      return null;
+    }
+    
+    const session = newSession as DeviceSession;
     await setStoredSession(session);
     return session;
-  }
-  
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-  
-  const { data: newSession, error } = await supabase
-    .from("device_sessions")
-    .insert({
-      user_id: userId,
-      device_id: deviceId,
-      device_name: deviceName,
-      expires_at: expiresAt.toISOString(),
-    })
-    .select("*")
-    .single();
-  
-  if (error || !newSession) {
-    console.error("Failed to register device:", error);
+  } catch (err) {
+    console.error("Device registration failed (non-fatal):", err);
     return null;
   }
-  
-  const session = newSession as DeviceSession;
-  await setStoredSession(session);
-  return session;
 }
 
 export async function sendHeartbeat(): Promise<boolean> {
-  const session = await getStoredSession();
-  if (!session) return false;
-  
-  const supabase = getSupabase();
-  
-  const { data, error } = await supabase.rpc("device_session_heartbeat", {
-    p_session_id: session.id,
-  });
-  
-  if (error) {
-    console.error("Heartbeat error:", error);
-    return false;
+  try {
+    const session = await getStoredSession();
+    if (!session) return true;
+    
+    const supabase = getSupabase();
+    
+    const { data, error } = await supabase.rpc("device_session_heartbeat", {
+      p_session_id: session.id,
+    });
+    
+    if (error) {
+      if (error.code === "42883" || error.message?.includes("does not exist")) {
+        return true;
+      }
+      console.error("Heartbeat error:", error);
+      return true;
+    }
+    
+    return data === true;
+  } catch (err) {
+    console.error("Heartbeat failed (non-fatal):", err);
+    return true;
   }
-  
-  return data === true;
 }
 
 export async function checkSessionValid(): Promise<boolean> {
-  const session = await getStoredSession();
-  if (!session) return false;
-  
-  if (session.revoked_at) return false;
-  
-  const expiresAt = session.expires_at 
-    ? new Date(session.expires_at) 
-    : new Date(new Date(session.created_at).getTime() + 30 * 24 * 60 * 60 * 1000);
-  
-  if (expiresAt <= new Date()) return false;
-  
-  const supabase = getSupabase();
-  const { data: freshSession, error } = await supabase
-    .from("device_sessions")
-    .select("*")
-    .eq("id", session.id)
-    .maybeSingle();
-  
-  if (error || !freshSession) return false;
-  
-  const fresh = freshSession as DeviceSession;
-  if (fresh.revoked_at) {
-    await setStoredSession(null);
-    return false;
+  try {
+    const session = await getStoredSession();
+    if (!session) return true;
+    
+    if (session.revoked_at) return false;
+    
+    const expiresAt = session.expires_at 
+      ? new Date(session.expires_at) 
+      : new Date(new Date(session.created_at).getTime() + 30 * 24 * 60 * 60 * 1000);
+    
+    if (expiresAt <= new Date()) return false;
+    
+    const supabase = getSupabase();
+    const { data: freshSession, error } = await supabase
+      .from("device_sessions")
+      .select("*")
+      .eq("id", session.id)
+      .maybeSingle();
+    
+    if (error) {
+      if (error.code === "42P01" || error.message?.includes("does not exist")) {
+        return true;
+      }
+      return true;
+    }
+    
+    if (!freshSession) return true;
+    
+    const fresh = freshSession as DeviceSession;
+    if (fresh.revoked_at) {
+      await setStoredSession(null);
+      return false;
+    }
+    
+    await setStoredSession(fresh);
+    return true;
+  } catch (err) {
+    console.error("Session validation failed (non-fatal):", err);
+    return true;
   }
-  
-  await setStoredSession(fresh);
-  return true;
 }
 
 export async function clearDeviceSession(): Promise<void> {

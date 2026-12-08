@@ -9,6 +9,7 @@ export function useDevices() {
   const [devices, setDevices] = useState<DeviceSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [tableExists, setTableExists] = useState<boolean | null>(null);
 
   const loadDevices = useCallback(async () => {
     const supabase = createClient();
@@ -19,8 +20,14 @@ export function useDevices() {
       .order("last_seen_at", { ascending: false });
 
     if (fetchError) {
-      setError(fetchError.message);
+      if (fetchError.code === "42P01" || fetchError.message?.includes("does not exist")) {
+        setTableExists(false);
+        setError(null);
+      } else {
+        setError(fetchError.message);
+      }
     } else {
+      setTableExists(true);
       setDevices((data as DeviceSession[]) ?? []);
       setError(null);
     }
@@ -41,8 +48,14 @@ export function useDevices() {
       if (cancelled) return;
       
       if (fetchError) {
-        setError(fetchError.message);
+        if (fetchError.code === "42P01" || fetchError.message?.includes("does not exist")) {
+          setTableExists(false);
+          setError(null);
+        } else {
+          setError(fetchError.message);
+        }
       } else {
+        setTableExists(true);
         setDevices((data as DeviceSession[]) ?? []);
         setError(null);
       }
@@ -59,8 +72,9 @@ export function useDevices() {
   }, []);
 
   const onlineDevices = devices.filter(isDeviceOnline);
-  const hasOnlineDevice = onlineDevices.length > 0;
+  const hasOnlineDevice = tableExists === false ? true : onlineDevices.length > 0;
   const defaultDevice = onlineDevices[0] ?? null;
+  const isLegacyMode = tableExists === false;
 
   const renameDevice = useCallback(async (deviceId: string, newName: string) => {
     const supabase = createClient();
@@ -108,6 +122,8 @@ export function useDevices() {
     defaultDevice,
     loading,
     error,
+    isLegacyMode,
+    tableExists,
     loadDevices,
     renameDevice,
     revokeDevice,
