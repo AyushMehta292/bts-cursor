@@ -63,11 +63,13 @@ CREATE POLICY "device_sessions_update_own"
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
 
--- Users can delete their own device sessions
+-- No DELETE policy on purpose: clients must not be able to delete device
+-- sessions. Deleting a revoked row would remove the record the revoke check
+-- looks up (and ON DELETE SET NULL would clear target_device_id on runs, so a
+-- targeted run would become claimable by any device). Revoke by setting
+-- revoked_at instead. Rows are removed only when the user account is deleted
+-- (ON DELETE CASCADE) or by prune_expired_device_sessions() (admin only).
 DROP POLICY IF EXISTS "device_sessions_delete_own" ON public.device_sessions;
-CREATE POLICY "device_sessions_delete_own"
-  ON public.device_sessions FOR DELETE
-  USING (auth.uid() = user_id);
 
 -- ---------------------------------------------------------------------------
 -- Add device targeting to run_requests
@@ -98,6 +100,7 @@ CREATE OR REPLACE FUNCTION public.device_session_effective_expires_at(
 )
 RETURNS timestamptz
 LANGUAGE sql
+SET search_path = public, pg_temp
 IMMUTABLE
 AS $$
   SELECT COALESCE(p_expires_at, p_created_at + INTERVAL '30 days');
@@ -113,6 +116,7 @@ CREATE OR REPLACE FUNCTION public.is_device_session_active(
 )
 RETURNS boolean
 LANGUAGE sql
+SET search_path = public, pg_temp
 IMMUTABLE
 AS $$
   SELECT p_revoked_at IS NULL 
@@ -131,12 +135,16 @@ CREATE OR REPLACE FUNCTION public.device_session_heartbeat(
 RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_session device_sessions%ROWTYPE;
   v_now timestamptz := now();
 BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN false;
+  END IF;
+
   SELECT * INTO v_session
   FROM device_sessions
   WHERE id = p_session_id
@@ -170,22 +178,33 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Function to prune expired sessions (call periodically via cron or manually)
+-- Function to prune expired sessions (admin / cron only)
+-- Only deletes sessions that are NOT revoked and are past their expiry, and
+-- that no run_requests row references. Revoked rows are kept so the revoke
+-- stays in effect and keeps blocking the device. Returns the number of deleted
+-- rows.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.prune_expired_device_sessions()
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_count integer;
 BEGIN
   WITH deleted AS (
-    DELETE FROM device_sessions
-    WHERE revoked_at IS NOT NULL
-       OR device_session_effective_expires_at(expires_at, created_at) < now()
-    RETURNING id
+    DELETE FROM device_sessions ds
+    WHERE ds.revoked_at IS NULL
+      AND device_session_effective_expires_at(ds.expires_at, ds.created_at) < now()
+      -- Keep sessions that a run still points at: the FKs are ON DELETE SET NULL,
+      -- so deleting one would turn a run targeted at that device into "any device".
+      AND NOT EXISTS (
+        SELECT 1 FROM run_requests rr
+        WHERE rr.target_device_id = ds.id
+           OR rr.claimed_by_device = ds.id
+      )
+    RETURNING ds.id
   )
   SELECT count(*) INTO v_count FROM deleted;
   
@@ -201,6 +220,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.enforce_targeted_run_claim()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   -- Only check when transitioning from pending to claimed
@@ -256,13 +276,17 @@ CREATE OR REPLACE FUNCTION public.acknowledge_run_delivery(
 RETURNS bigint
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_run run_requests%ROWTYPE;
   v_device device_sessions%ROWTYPE;
   v_new_ack_seq bigint;
 BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN NULL;
+  END IF;
+
   -- Get the run
   SELECT * INTO v_run
   FROM run_requests
@@ -315,11 +339,15 @@ RETURNS text
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_run run_requests%ROWTYPE;
 BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN NULL;
+  END IF;
+
   SELECT * INTO v_run
   FROM run_requests
   WHERE id = p_run_id
@@ -343,5 +371,81 @@ BEGIN
   END IF;
   
   RETURN 'pending';
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Keep a revocation permanent
+-- A client can UPDATE its own device_sessions rows (rename, revoke), so
+-- without this a revoked device could clear its own revoked_at and come back.
+-- Once revoked_at is set it cannot be cleared or moved.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.device_sessions_keep_revocation()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at THEN
+    RAISE EXCEPTION 'A revoked device session cannot be un-revoked'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS device_sessions_keep_revocation ON public.device_sessions;
+CREATE TRIGGER device_sessions_keep_revocation
+  BEFORE UPDATE ON public.device_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.device_sessions_keep_revocation();
+
+-- ---------------------------------------------------------------------------
+-- Execute privileges
+-- Postgres grants EXECUTE on new functions to PUBLIC by default, and in
+-- Supabase anon/authenticated inherit it. Lock the functions down:
+--   * prune_expired_device_sessions: admin only (not PUBLIC/anon/authenticated)
+--   * client RPCs: authenticated only (plus service_role for server use)
+--   * trigger functions: not callable directly by clients
+-- Written so it also works on a plain Postgres without Supabase roles.
+-- ---------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.prune_expired_device_sessions() FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION public.device_session_heartbeat(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.acknowledge_run_delivery(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.get_run_delivery_status(uuid, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.enforce_targeted_run_claim() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.device_sessions_keep_revocation() FROM PUBLIC;
+
+DO $$
+DECLARE
+  v_client_fns text[] := ARRAY[
+    'public.device_session_heartbeat(uuid)',
+    'public.acknowledge_run_delivery(uuid, uuid)',
+    'public.get_run_delivery_status(uuid, integer)'
+  ];
+  v_fn text;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.prune_expired_device_sessions() FROM anon';
+    FOREACH v_fn IN ARRAY v_client_fns LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM anon', v_fn);
+    END LOOP;
+    EXECUTE 'REVOKE ALL ON FUNCTION public.enforce_targeted_run_claim() FROM anon';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.device_sessions_keep_revocation() FROM anon';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.prune_expired_device_sessions() FROM authenticated';
+    FOREACH v_fn IN ARRAY v_client_fns LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO authenticated', v_fn);
+    END LOOP;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.prune_expired_device_sessions() TO service_role';
+    FOREACH v_fn IN ARRAY v_client_fns LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', v_fn);
+    END LOOP;
+  END IF;
 END;
 $$;

@@ -82,6 +82,26 @@ Device sessions expire after 30 days of inactivity using a sliding window:
 3. Heartbeat writes are throttled to once per hour to reduce database load
 4. `prune_expired_device_sessions()` can be called periodically (e.g., via pg_cron) to clean up
 
+## Security hardening of database functions
+
+- `prune_expired_device_sessions()` is admin only: EXECUTE is revoked from
+  `PUBLIC`, `anon` and `authenticated`, and granted to `service_role`. Run it
+  from pg_cron or the SQL editor (as `postgres`), not from the app.
+- Prune only deletes expired sessions that are **not revoked** and that no
+  `run_requests` row points at. Revoked rows are kept so a revoke stays in
+  effect.
+- Clients cannot delete `device_sessions` rows (there is no DELETE policy), and
+  once `revoked_at` is set it cannot be cleared (trigger
+  `device_sessions_keep_revocation`).
+- `user_clips_metadata(p_user_id)` only returns data when `p_user_id` is the
+  caller (`auth.uid()`); otherwise it returns no rows.
+- Client RPCs (`device_session_heartbeat`, `acknowledge_run_delivery`,
+  `get_run_delivery_status`, `user_clips_metadata`) are executable by
+  `authenticated` only, not `anon`.
+- Every function created by the migrations pins `search_path`.
+
+Security tests: `supabase/tests/test_security_definer.sql`.
+
 For backward compatibility:
 - NULL `expires_at` is treated as `created_at + 30 days`
 - The `device_session_effective_expires_at()` function handles this calculation

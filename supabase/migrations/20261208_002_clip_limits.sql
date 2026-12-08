@@ -8,6 +8,7 @@
 CREATE OR REPLACE FUNCTION public.user_clips_total_bytes(p_user_id uuid)
 RETURNS bigint
 LANGUAGE sql
+SET search_path = public, pg_temp
 STABLE
 AS $$
   SELECT COALESCE(SUM(octet_length(content)), 0)::bigint
@@ -21,6 +22,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.user_clips_count(p_user_id uuid)
 RETURNS integer
 LANGUAGE sql
+SET search_path = public, pg_temp
 STABLE
 AS $$
   SELECT COUNT(*)::integer
@@ -34,6 +36,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.enforce_clip_limits()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_max_clips integer := 500;
@@ -90,6 +93,7 @@ ALTER TABLE public.clips
 CREATE OR REPLACE FUNCTION public.increment_clip_version()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   NEW.version := OLD.version + 1;
@@ -113,16 +117,67 @@ RETURNS TABLE (
   max_version bigint,
   last_updated timestamptz
 )
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
+BEGIN
+  -- SECURITY DEFINER bypasses RLS, so only return the caller's own metadata.
+  -- Returns no rows for anonymous callers or when asking about another user.
+  IF auth.uid() IS NULL OR p_user_id IS DISTINCT FROM auth.uid() THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
   SELECT 
     COUNT(*)::integer AS clip_count,
     COALESCE(SUM(octet_length(content)), 0)::bigint AS total_bytes,
     COALESCE(MAX(version), 0)::bigint AS max_version,
-    MAX(updated_at) AS last_updated
-  FROM clips
-  WHERE user_id = p_user_id;
+    MAX(c.updated_at) AS last_updated
+  FROM clips c
+  WHERE c.user_id = auth.uid();
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Execute privileges (see 001 for rationale).
+-- The helper functions below are SECURITY INVOKER, but they take an arbitrary
+-- user id, so keep them away from anon as well.
+-- ---------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.user_clips_metadata(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.user_clips_total_bytes(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.user_clips_count(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.enforce_clip_limits() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.increment_clip_version() FROM PUBLIC;
+
+DO $$
+DECLARE
+  v_fns text[] := ARRAY[
+    'public.user_clips_metadata(uuid)',
+    'public.user_clips_total_bytes(uuid)',
+    'public.user_clips_count(uuid)'
+  ];
+  v_fn text;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    FOREACH v_fn IN ARRAY v_fns LOOP
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM anon', v_fn);
+    END LOOP;
+    EXECUTE 'REVOKE ALL ON FUNCTION public.enforce_clip_limits() FROM anon';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.increment_clip_version() FROM anon';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    FOREACH v_fn IN ARRAY v_fns LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO authenticated', v_fn);
+    END LOOP;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOREACH v_fn IN ARRAY v_fns LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', v_fn);
+    END LOOP;
+  END IF;
+END;
 $$;
