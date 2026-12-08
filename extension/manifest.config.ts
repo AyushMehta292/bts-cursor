@@ -21,6 +21,12 @@ export default defineManifest({
       run_at: "document_idle",
       all_frames: false,
     },
+    {
+      matches: ["https://bypass.build/*", "http://localhost:3000/*"],
+      js: ["src/content/portal.ts"],
+      run_at: "document_start",
+      all_frames: false,
+    },
   ],
   permissions: ["storage", "alarms", "scripting", "tabs", "activeTab"],
   host_permissions: ["<all_urls>", "https://*.supabase.co/*"],
