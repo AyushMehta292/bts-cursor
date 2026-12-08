@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { ClipCard } from "@/components/ClipCard";
 import { ClipForm, type ClipFormValues } from "@/components/ClipForm";
 import { createClient } from "@/lib/supabase/client";
@@ -28,8 +28,32 @@ export default function ClipsPage() {
   }, []);
 
   useEffect(() => {
-    loadClips();
-  }, [loadClips]);
+    let cancelled = false;
+    
+    async function fetchClips() {
+      const supabase = createClient();
+      const { data, error: fetchError } = await supabase
+        .from("clips")
+        .select("*")
+        .order("created_at", { ascending: false });
+      
+      if (cancelled) return;
+      
+      if (fetchError) {
+        setError(fetchError.message);
+      } else {
+        setClips((data as Clip[]) ?? []);
+        setError(null);
+      }
+      setLoading(false);
+    }
+    
+    fetchClips();
+    
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function handleCreate(values: ClipFormValues) {
     const supabase = createClient();
