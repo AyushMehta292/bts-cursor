@@ -11,6 +11,7 @@ import {
 import { ClipForm, type ClipFormValues } from "./ClipForm";
 import { DevicePicker } from "./DevicePicker";
 import { useDevices } from "@/lib/hooks/useDevices";
+import { useDeliveryStatus } from "@/lib/hooks/useDeliveryStatus";
 
 type Props = {
   clip: Clip;
@@ -52,6 +53,7 @@ export function ClipCard({ clip, onChanged }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const { devices, onlineDevices, defaultDevice, isLegacyMode } = useDevices();
+  const deliveryStatus = useDeliveryStatus(activeRun, devices);
 
   useEffect(() => {
     let cancelled = false;
@@ -181,6 +183,28 @@ export function ClipCard({ clip, onChanged }: Props) {
     activeRun?.status === "running" ||
     activeRun?.status === "paused" ||
     activeRun?.status === "claimed";
+  const isTargeted = !!activeRun?.target_device_id;
+  const isPending = activeRun?.status === "pending";
+
+  async function handleRetarget(newDeviceId: string) {
+    if (!activeRun) return;
+    setBusy(true);
+    setError(null);
+    const supabase = createClient();
+    const { data, error: updateError } = await supabase
+      .from("run_requests")
+      .update({ target_device_id: newDeviceId })
+      .eq("id", activeRun.id)
+      .eq("status", "pending")
+      .select("*")
+      .single();
+    setBusy(false);
+    if (updateError) {
+      setError(updateError.message);
+      return;
+    }
+    setActiveRun(data as RunRequest);
+  }
 
   if (editing) {
     return (
@@ -219,6 +243,22 @@ export function ClipCard({ clip, onChanged }: Props) {
                 {activeRun.progress_index > 0
                   ? ` · ${activeRun.progress_index} chars`
                   : ""}
+              </span>
+            )}
+            {isPending && isTargeted && !isLegacyMode && !deliveryStatus.isLegacyMode && (
+              <span
+                className={`rounded-full px-2 py-0.5 font-medium ${
+                  deliveryStatus.state === "expired"
+                    ? "bg-amber-100 text-warning"
+                    : deliveryStatus.state === "delivered"
+                    ? "bg-green-100 text-success"
+                    : "bg-blue-100 text-primary"
+                }`}
+              >
+                {deliveryStatus.state === "waiting" &&
+                  `Waiting for ${deliveryStatus.targetDeviceName ?? "device"}…`}
+                {deliveryStatus.state === "delivered" && "Delivered"}
+                {deliveryStatus.state === "expired" && "Not picked up"}
               </span>
             )}
           </div>
@@ -315,6 +355,33 @@ export function ClipCard({ clip, onChanged }: Props) {
         </div>
       )}
 
+      {/* Show retarget options when delivery expired */}
+      {isPending && isTargeted && deliveryStatus.state === "expired" && !isLegacyMode && (
+        <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
+          <p className="mb-2 text-sm text-amber-800">
+            Run wasn&apos;t picked up by {deliveryStatus.targetDeviceName ?? "the target device"}.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-muted">Retarget to:</span>
+            <DevicePicker
+              devices={devices}
+              selectedDeviceId={null}
+              onSelect={(deviceId) => deviceId && handleRetarget(deviceId)}
+              disabled={busy}
+              placeholder="Select device…"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setRunStatus("cancelled")}
+              className="rounded px-3 py-1.5 text-xs font-medium text-danger hover:bg-red-50"
+            >
+              Cancel run
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="mt-4 flex items-center gap-2">
         {!isActive ? (
           <button
@@ -334,6 +401,16 @@ export function ClipCard({ clip, onChanged }: Props) {
           >
             {isPaused ? "Resume" : "Pause"}
           </button>
+        ) : isPending && isTargeted && deliveryStatus.state === "waiting" ? (
+          <button
+            type="button"
+            disabled
+            className="rounded-lg bg-slate-200 px-4 py-2 text-sm font-medium text-muted"
+          >
+            Waiting for {deliveryStatus.targetDeviceName ?? "device"}…
+          </button>
+        ) : isPending && isTargeted && deliveryStatus.state === "expired" ? (
+          null
         ) : (
           <button
             type="button"

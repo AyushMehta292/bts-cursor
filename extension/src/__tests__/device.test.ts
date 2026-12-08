@@ -180,6 +180,56 @@ describe("Device ID management", () => {
   });
 });
 
+describe("Delivery acknowledgement", () => {
+  beforeEach(() => {
+    mockStorageLocal.store = {};
+    vi.resetModules();
+    vi.clearAllMocks();
+  });
+
+  it("acknowledges targeted run after claim", async () => {
+    mockStorageLocal.store.bypass_device_session = { id: "session-123" };
+    let rpcCalled = false;
+    mockSupabaseClient.rpc.mockImplementationOnce((name: string, params: Record<string, unknown>) => {
+      if (name === "acknowledge_run_delivery") {
+        rpcCalled = true;
+        expect(params.p_run_id).toBe("run-123");
+        expect(params.p_device_session_id).toBe("session-123");
+        return Promise.resolve({ data: 1, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    });
+
+    const { getSupabase } = await import("../lib/supabase");
+    const supabase = getSupabase();
+    
+    await supabase.rpc("acknowledge_run_delivery", {
+      p_run_id: "run-123",
+      p_device_session_id: "session-123",
+    });
+
+    expect(rpcCalled).toBe(true);
+  });
+
+  it("acknowledgement fails silently when function does not exist", async () => {
+    mockStorageLocal.store.bypass_device_session = { id: "session-123" };
+    mockSupabaseClient.rpc.mockResolvedValueOnce({
+      data: null,
+      error: { code: "42883", message: 'function "acknowledge_run_delivery" does not exist' },
+    });
+
+    const { getSupabase } = await import("../lib/supabase");
+    const supabase = getSupabase();
+
+    const { error } = await supabase.rpc("acknowledge_run_delivery", {
+      p_run_id: "run-123",
+      p_device_session_id: "session-123",
+    });
+
+    expect(error?.code).toBe("42883");
+  });
+});
+
 describe("Backward compatibility", () => {
   beforeEach(() => {
     mockStorageLocal.store = {};

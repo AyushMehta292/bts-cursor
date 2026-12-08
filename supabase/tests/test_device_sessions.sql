@@ -349,6 +349,114 @@ SELECT test_ctx.assert_true(
 );
 
 -- ---------------------------------------------------------------------------
+-- TEST 14: Acknowledge delivery only works for claiming device
+-- ---------------------------------------------------------------------------
+DO $$ BEGIN RAISE NOTICE 'TEST 14: Acknowledge delivery permissions'; END $$;
+
+-- Create a targeted run claimed by Alice's first device
+INSERT INTO public.run_requests (id, user_id, clip_id, status, target_device_id, claimed_by_device)
+VALUES ('44444444-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '11111111-1111-1111-1111-111111111111', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'claimed', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+
+-- Correct device acknowledges
+DO $$
+DECLARE
+  v_ack_seq bigint;
+BEGIN
+  SELECT public.acknowledge_run_delivery('44444444-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') INTO v_ack_seq;
+  
+  PERFORM test_ctx.assert_true(
+    'ack_correct_device_succeeds',
+    v_ack_seq IS NOT NULL,
+    'Correct device can acknowledge delivery'
+  );
+END $$;
+
+-- Wrong device tries to acknowledge (Bob's device)
+SELECT test_ctx.set_user('22222222-2222-2222-2222-222222222222');
+
+DO $$
+DECLARE
+  v_ack_seq bigint;
+BEGIN
+  SELECT public.acknowledge_run_delivery('44444444-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') INTO v_ack_seq;
+  
+  PERFORM test_ctx.assert_true(
+    'ack_wrong_user_returns_null',
+    v_ack_seq IS NULL,
+    'Wrong user cannot acknowledge delivery'
+  );
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- TEST 15: Delivery status transitions
+-- ---------------------------------------------------------------------------
+DO $$ BEGIN RAISE NOTICE 'TEST 15: Delivery status transitions'; END $$;
+
+SELECT test_ctx.set_user('11111111-1111-1111-1111-111111111111');
+
+-- Create a fresh pending targeted run
+INSERT INTO public.run_requests (id, user_id, clip_id, status, target_device_id, created_at)
+VALUES ('55555555-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '11111111-1111-1111-1111-111111111111', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'pending', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', now());
+
+-- Should be pending initially
+SELECT test_ctx.assert_true(
+  'delivery_pending_initial',
+  public.get_run_delivery_status('55555555-aaaa-aaaa-aaaa-aaaaaaaaaaaa') = 'pending',
+  'Fresh targeted run is pending'
+);
+
+-- Claim it
+UPDATE public.run_requests
+SET status = 'claimed', claimed_by_device = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+WHERE id = '55555555-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+
+-- Should be delivered after claim
+SELECT test_ctx.assert_true(
+  'delivery_delivered_after_claim',
+  public.get_run_delivery_status('55555555-aaaa-aaaa-aaaa-aaaaaaaaaaaa') = 'delivered',
+  'Claimed run shows as delivered'
+);
+
+-- Create an old pending run (should be expired)
+INSERT INTO public.run_requests (id, user_id, clip_id, status, target_device_id, created_at)
+VALUES ('66666666-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '11111111-1111-1111-1111-111111111111', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'pending', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', now() - INTERVAL '1 minute');
+
+-- Should be expired with 30s timeout
+SELECT test_ctx.assert_true(
+  'delivery_expired_after_timeout',
+  public.get_run_delivery_status('66666666-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 30) = 'expired',
+  'Old pending run shows as expired'
+);
+
+-- ---------------------------------------------------------------------------
+-- TEST 16: Non-targeted runs have NULL delivery status semantics
+-- ---------------------------------------------------------------------------
+DO $$ BEGIN RAISE NOTICE 'TEST 16: Non-targeted run delivery status'; END $$;
+
+-- Create a non-targeted run
+INSERT INTO public.run_requests (id, user_id, clip_id, status, target_device_id, created_at)
+VALUES ('77777777-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '11111111-1111-1111-1111-111111111111', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'pending', NULL, now());
+
+-- Non-targeted pending run should be 'pending' 
+SELECT test_ctx.assert_true(
+  'non_targeted_pending',
+  public.get_run_delivery_status('77777777-aaaa-aaaa-aaaa-aaaaaaaaaaaa') = 'pending',
+  'Non-targeted pending run is pending'
+);
+
+-- Claim it without claimed_by_device
+UPDATE public.run_requests
+SET status = 'claimed'
+WHERE id = '77777777-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+
+-- Should be delivered (no target means any claim is valid)
+SELECT test_ctx.assert_true(
+  'non_targeted_delivered',
+  public.get_run_delivery_status('77777777-aaaa-aaaa-aaaa-aaaaaaaaaaaa') = 'delivered',
+  'Non-targeted claimed run shows as delivered'
+);
+
+-- ---------------------------------------------------------------------------
 -- Print summary
 -- ---------------------------------------------------------------------------
 DO $$ BEGIN RAISE NOTICE ''; RAISE NOTICE '========== TEST SUMMARY =========='; END $$;

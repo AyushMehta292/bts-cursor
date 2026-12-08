@@ -9,9 +9,10 @@ type Props = {
   selectedDeviceId: string | null;
   onSelect: (deviceId: string | null) => void;
   disabled?: boolean;
+  placeholder?: string;
 };
 
-export function DevicePicker({ devices, selectedDeviceId, onSelect, disabled }: Props) {
+export function DevicePicker({ devices, selectedDeviceId, onSelect, disabled, placeholder }: Props) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -53,7 +54,7 @@ export function DevicePicker({ devices, selectedDeviceId, onSelect, disabled }: 
               </span>
             </>
           ) : (
-            <span className="text-muted">Any available device</span>
+            <span className="text-muted">{placeholder ?? "Any available device"}</span>
           )}
         </div>
         <svg

@@ -266,6 +266,15 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
 
   await setOwnedRun(run.id, userId);
 
+  if (run.target_device_id && sessionId) {
+    void supabase.rpc("acknowledge_run_delivery", {
+      p_run_id: run.id,
+      p_device_session_id: sessionId,
+    }).catch(() => {
+      // Non-fatal: function may not exist in legacy mode
+    });
+  }
+
   const clip = cachedClips.find((c) => c.id === run.clip_id);
   let clipData = clip;
   
