@@ -26,6 +26,58 @@ let scrollSettings: UserSettings | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let activeTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownStatus: string | null = null;
+let currentUserId: string | null = null;
+
+interface OwnedRun {
+  runId: string;
+  userId: string;
+}
+
+async function getOwnedRun(): Promise<OwnedRun | null> {
+  const result = await chrome.storage.local.get("bypass_owned_run");
+  return (result.bypass_owned_run as OwnedRun | undefined) ?? null;
+}
+
+async function setOwnedRun(runId: string, userId: string): Promise<void> {
+  await chrome.storage.local.set({ bypass_owned_run: { runId, userId } });
+}
+
+async function clearOwnedRun(): Promise<void> {
+  await chrome.storage.local.remove("bypass_owned_run");
+}
+
+/**
+ * Reset all per-user state. Called on logout, auth change, or when a
+ * different user logs in without explicit logout. This ensures the next
+ * user never sees the previous user's state.
+ */
+async function resetUserState() {
+  // Stop any active typing in the content script
+  if (activeTabId != null && (mode === "typing" || mode === "paused")) {
+    await sendToTab(activeTabId, { type: "TYPING_STOP" });
+  }
+  
+  // Stop any active scrolling
+  if (activeTabId != null && mode === "scrolling") {
+    await sendToTab(activeTabId, { type: "SCROLL_STOP" });
+  }
+  
+  // Reset module-level state
+  mode = "idle";
+  activeRunId = null;
+  activeTabId = null;
+  lastError = null;
+  scrollSettings = null;
+  lastKnownStatus = null;
+  currentUserId = null;
+  
+  // Stop active polling
+  stopActivePolling();
+  
+  // Clear all per-user data from chrome.storage.local
+  await chrome.storage.local.remove("bypass_status");
+  await clearOwnedRun();
+}
 
 async function publishStatus() {
   const status = await getStatus();
@@ -154,7 +206,7 @@ async function markRun(
   await supabase.from("run_requests").update(patch).eq("id", runId);
 }
 
-async function claimAndStartRun(run: RunRequest) {
+async function claimAndStartRun(run: RunRequest, userId: string) {
   const supabase = getSupabase();
 
   await stopScrolling();
@@ -173,6 +225,9 @@ async function claimAndStartRun(run: RunRequest) {
   if (claimError || !claimed) {
     return;
   }
+
+  // Store locally that this browser owns this run
+  await setOwnedRun(run.id, userId);
 
   const { data: clip, error: clipError } = await supabase
     .from("clips")
@@ -232,6 +287,23 @@ async function claimAndStartRun(run: RunRequest) {
   await publishStatus();
 
   const typedClip = clip as Clip;
+  
+  // Final status check right before starting - closes the race window
+  // between claim and typing start where user might have cancelled
+  const { data: finalCheck } = await supabase
+    .from("run_requests")
+    .select("status")
+    .eq("id", run.id)
+    .single();
+  
+  if (finalCheck?.status === "cancelled") {
+    mode = "idle";
+    activeRunId = null;
+    await clearOwnedRun();
+    await publishStatus();
+    return;
+  }
+  
   const response = await sendToTabRobust<{ ok?: boolean }>(tabId, {
     type: "TYPING_START",
     payload: {
@@ -257,7 +329,7 @@ async function claimAndStartRun(run: RunRequest) {
     return;
   }
 
-  if (startPaused) {
+  if (finalCheck?.status === "paused" || startPaused) {
     await sendToTab(tabId, { type: "TYPING_PAUSE" });
   }
 
@@ -294,6 +366,7 @@ async function handleActiveRunControl(run: RunRequest) {
     activeRunId = null;
     lastKnownStatus = null;
     stopActivePolling();
+    await clearOwnedRun();
     await publishStatus();
   }
 }
@@ -318,6 +391,7 @@ async function finishRun(
     mode = "idle";
     lastKnownStatus = null;
     stopActivePolling();
+    await clearOwnedRun();
     await publishStatus();
   }
 }
@@ -329,10 +403,19 @@ async function pollIdle() {
       data: { session },
     } = await supabase.auth.getSession();
     if (!session) {
-      if (mode === "scrolling") await stopScrolling();
+      // User logged out or session expired - reset state if we had a user
+      if (currentUserId !== null) {
+        await resetUserState();
+      }
       await publishStatus();
       return;
     }
+
+    // Detect if a different user logged in without explicit logout
+    if (currentUserId !== null && currentUserId !== session.user.id) {
+      await resetUserState();
+    }
+    currentUserId = session.user.id;
 
     const { data: settings } = await supabase
       .from("user_settings")
@@ -355,55 +438,63 @@ async function pollIdle() {
       .maybeSingle();
 
     if (pending) {
-      await claimAndStartRun(pending as RunRequest);
+      await claimAndStartRun(pending as RunRequest, session.user.id);
       return;
     }
 
-    // Resume an orphaned running/paused run after service worker restart
-    const { data: active } = await supabase
-      .from("run_requests")
-      .select("*")
-      .eq("user_id", session.user.id)
-      .in("status", ["running", "paused", "claimed"])
-      .order("updated_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // Resume a run that THIS browser owns after service worker restart.
+    // We only resume runs we claimed locally - never take over runs from other browsers.
+    const ownedRun = await getOwnedRun();
+    if (ownedRun && ownedRun.userId === session.user.id && !activeRunId) {
+      // Verify the run still exists and is in a resumable state
+      const { data: run } = await supabase
+        .from("run_requests")
+        .select("*")
+        .eq("id", ownedRun.runId)
+        .eq("user_id", session.user.id)
+        .in("status", ["running", "paused", "claimed"])
+        .maybeSingle();
 
-    if (active && !activeRunId) {
-      const run = active as RunRequest;
-      activeRunId = run.id;
-      mode = run.status === "paused" ? "paused" : "typing";
-      lastKnownStatus = run.status;
-      await publishStatus();
+      if (run) {
+        // This browser owns this run - resume it after service worker restart
+        const typedRun = run as RunRequest;
+        activeRunId = typedRun.id;
+        mode = typedRun.status === "paused" ? "paused" : "typing";
+        lastKnownStatus = typedRun.status;
+        await publishStatus();
 
-      const tabId = await getActiveTabId();
-      if (tabId != null) {
-        activeTabId = tabId;
-        const { data: clip } = await supabase
-          .from("clips")
-          .select("*")
-          .eq("id", run.clip_id)
-          .single();
-        if (clip) {
-          const typedClip = clip as Clip;
-          await sendToTabRobust(tabId, {
-            type: "TYPING_START",
-            payload: {
-              runId: run.id,
-              content: typedClip.content,
-              minWpm: typedClip.min_wpm,
-              maxWpm: typedClip.max_wpm,
-              mistakesEnabled: typedClip.mistakes_enabled,
-              startIndex: run.progress_index ?? 0,
-            },
-          });
-          if (run.status === "paused") {
-            await sendToTab(tabId, { type: "TYPING_PAUSE" });
+        const tabId = await getActiveTabId();
+        if (tabId != null) {
+          activeTabId = tabId;
+          const { data: clip } = await supabase
+            .from("clips")
+            .select("*")
+            .eq("id", typedRun.clip_id)
+            .single();
+          if (clip) {
+            const typedClip = clip as Clip;
+            await sendToTabRobust(tabId, {
+              type: "TYPING_START",
+              payload: {
+                runId: typedRun.id,
+                content: typedClip.content,
+                minWpm: typedClip.min_wpm,
+                maxWpm: typedClip.max_wpm,
+                mistakesEnabled: typedClip.mistakes_enabled,
+                startIndex: typedRun.progress_index ?? 0,
+              },
+            });
+            if (typedRun.status === "paused") {
+              await sendToTab(tabId, { type: "TYPING_PAUSE" });
+            }
           }
         }
+        startActivePolling();
+        return;
+      } else {
+        // Run no longer exists or finished - clear local ownership
+        await clearOwnedRun();
       }
-      startActivePolling();
-      return;
     }
 
     await startScrollingIfNeeded();
@@ -493,7 +584,8 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message.type === "AUTH_CHANGED") {
-      void pollIdle().then(() => getStatus().then(sendResponse));
+      // Reset all state before checking for new user
+      void resetUserState().then(() => pollIdle().then(() => getStatus().then(sendResponse)));
       return true;
     }
 

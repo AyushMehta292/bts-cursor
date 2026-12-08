@@ -2,3 +2,18 @@
 *.log
 .vscode/
 .idea/
+
+# Environment files (keep .env.example and .env.local.example for documentation)
+.env
+.env.local
+.env.*.local
+!.env.example
+!.env.local.example
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+.next/
+out/

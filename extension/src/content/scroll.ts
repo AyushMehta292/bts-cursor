@@ -2,7 +2,6 @@ import type { BgToContent, ContentToBg } from "../lib/messages";
 import type { ScrollStartPayload } from "../lib/types";
 
 let scrolling = false;
-let scrollPromise: Promise<void> | null = null;
 let config: ScrollStartPayload | null = null;
 
 function sleep(ms: number) {
@@ -59,9 +58,7 @@ chrome.runtime.onMessage.addListener((message: BgToContent, _sender, sendRespons
     config = message.payload;
     if (!scrolling) {
       scrolling = true;
-      scrollPromise = runScrollLoop().finally(() => {
-        scrollPromise = null;
-      });
+      void runScrollLoop();
     }
     sendResponse({ ok: true });
     return true;
