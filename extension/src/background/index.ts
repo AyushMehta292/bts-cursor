@@ -419,18 +419,41 @@ async function pollIdle() {
       return;
     }
 
-    // Resume an orphaned running/paused run after service worker restart
+    // Resume an orphaned running/paused run after service worker restart.
+    // A run is considered orphaned if it's in an active state but hasn't been
+    // updated recently. This prevents a second browser from hijacking a run
+    // that's actively being typed by another browser instance.
+    const ORPHAN_THRESHOLD_MS = 30000; // 30 seconds - longer than active poll interval
+    const orphanCutoff = new Date(Date.now() - ORPHAN_THRESHOLD_MS).toISOString();
+    
     const { data: active } = await supabase
       .from("run_requests")
       .select("*")
       .eq("user_id", session.user.id)
       .in("status", ["running", "paused", "claimed"])
+      .lt("updated_at", orphanCutoff) // Only if NOT recently updated
       .order("updated_at", { ascending: false })
       .limit(1)
       .maybeSingle();
 
     if (active && !activeRunId) {
       const run = active as RunRequest;
+      
+      // Try to atomically claim the orphaned run by updating its timestamp.
+      // If another browser just grabbed it, this will fail (row already updated).
+      const { data: claimed, error: claimError } = await supabase
+        .from("run_requests")
+        .update({ updated_at: new Date().toISOString() })
+        .eq("id", run.id)
+        .lt("updated_at", orphanCutoff) // Double-check it's still orphaned
+        .select("*")
+        .maybeSingle();
+      
+      if (claimError || !claimed) {
+        // Another browser grabbed it, or it's no longer orphaned
+        return;
+      }
+      
       activeRunId = run.id;
       mode = run.status === "paused" ? "paused" : "typing";
       lastKnownStatus = run.status;
