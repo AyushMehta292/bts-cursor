@@ -102,9 +102,17 @@ export default function App() {
     try {
       const supabase = getSupabase();
       await supabase.auth.signOut();
+      // AUTH_CHANGED will reset all background state and clear bypass_status
       await chrome.runtime.sendMessage({ type: "AUTH_CHANGED" });
       await refreshStatus();
     } catch (err) {
+      // Even if signOut fails (e.g. network error), still notify background
+      // to reset state so we don't leave stale user data
+      try {
+        await chrome.runtime.sendMessage({ type: "AUTH_CHANGED" });
+      } catch {
+        // Background might be restarting, ignore
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);

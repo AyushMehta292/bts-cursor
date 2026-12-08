@@ -26,6 +26,39 @@ let scrollSettings: UserSettings | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let activeTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownStatus: string | null = null;
+let currentUserId: string | null = null;
+
+/**
+ * Reset all per-user state. Called on logout, auth change, or when a
+ * different user logs in without explicit logout. This ensures the next
+ * user never sees the previous user's state.
+ */
+async function resetUserState() {
+  // Stop any active typing in the content script
+  if (activeTabId != null && (mode === "typing" || mode === "paused")) {
+    await sendToTab(activeTabId, { type: "TYPING_STOP" });
+  }
+  
+  // Stop any active scrolling
+  if (activeTabId != null && mode === "scrolling") {
+    await sendToTab(activeTabId, { type: "SCROLL_STOP" });
+  }
+  
+  // Reset module-level state
+  mode = "idle";
+  activeRunId = null;
+  activeTabId = null;
+  lastError = null;
+  scrollSettings = null;
+  lastKnownStatus = null;
+  currentUserId = null;
+  
+  // Stop active polling
+  stopActivePolling();
+  
+  // Clear all per-user data from chrome.storage.local
+  await chrome.storage.local.remove("bypass_status");
+}
 
 async function publishStatus() {
   const status = await getStatus();
@@ -232,6 +265,22 @@ async function claimAndStartRun(run: RunRequest) {
   await publishStatus();
 
   const typedClip = clip as Clip;
+  
+  // Final status check right before starting - closes the race window
+  // between claim and typing start where user might have cancelled
+  const { data: finalCheck } = await supabase
+    .from("run_requests")
+    .select("status")
+    .eq("id", run.id)
+    .single();
+  
+  if (finalCheck?.status === "cancelled") {
+    mode = "idle";
+    activeRunId = null;
+    await publishStatus();
+    return;
+  }
+  
   const response = await sendToTabRobust<{ ok?: boolean }>(tabId, {
     type: "TYPING_START",
     payload: {
@@ -240,7 +289,9 @@ async function claimAndStartRun(run: RunRequest) {
       minWpm: typedClip.min_wpm,
       maxWpm: typedClip.max_wpm,
       mistakesEnabled: typedClip.mistakes_enabled,
-      startIndex: latest?.progress_index ?? run.progress_index ?? 0,
+      startIndex: finalCheck?.status === "paused" 
+        ? (latest?.progress_index ?? run.progress_index ?? 0)
+        : (latest?.progress_index ?? run.progress_index ?? 0),
     },
   });
 
@@ -257,7 +308,7 @@ async function claimAndStartRun(run: RunRequest) {
     return;
   }
 
-  if (startPaused) {
+  if (finalCheck?.status === "paused" || startPaused) {
     await sendToTab(tabId, { type: "TYPING_PAUSE" });
   }
 
@@ -329,10 +380,19 @@ async function pollIdle() {
       data: { session },
     } = await supabase.auth.getSession();
     if (!session) {
-      if (mode === "scrolling") await stopScrolling();
+      // User logged out or session expired - reset state if we had a user
+      if (currentUserId !== null) {
+        await resetUserState();
+      }
       await publishStatus();
       return;
     }
+
+    // Detect if a different user logged in without explicit logout
+    if (currentUserId !== null && currentUserId !== session.user.id) {
+      await resetUserState();
+    }
+    currentUserId = session.user.id;
 
     const { data: settings } = await supabase
       .from("user_settings")
@@ -493,7 +553,8 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message.type === "AUTH_CHANGED") {
-      void pollIdle().then(() => getStatus().then(sendResponse));
+      // Reset all state before checking for new user
+      void resetUserState().then(() => pollIdle().then(() => getStatus().then(sendResponse)));
       return true;
     }
 
