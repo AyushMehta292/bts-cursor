@@ -299,6 +299,7 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
   if (finalCheck?.status === "cancelled") {
     mode = "idle";
     activeRunId = null;
+    await clearOwnedRun();
     await publishStatus();
     return;
   }
@@ -311,7 +312,7 @@ async function claimAndStartRun(run: RunRequest, userId: string) {
       minWpm: typedClip.min_wpm,
       maxWpm: typedClip.max_wpm,
       mistakesEnabled: typedClip.mistakes_enabled,
-      startIndex: run.progress_index ?? 0,
+      startIndex: latest?.progress_index ?? run.progress_index ?? 0,
     },
   });
 
