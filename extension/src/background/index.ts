@@ -15,8 +15,11 @@ import type {
 
 const IDLE_POLL_ALARM = "bypass-idle-poll";
 const ACTIVE_POLL_ALARM = "bypass-active-poll";
+const HEARTBEAT_ALARM = "bypass-heartbeat";
 const IDLE_POLL_MS = 5000;
 const ACTIVE_POLL_MS = 1000;
+const HEARTBEAT_MS = 10000; // Send heartbeat every 10 seconds
+const ORPHAN_THRESHOLD_MS = 30000; // Consider orphaned after 30s without heartbeat
 
 let mode: Mode = "idle";
 let activeRunId: string | null = null;
@@ -25,8 +28,66 @@ let lastError: string | null = null;
 let scrollSettings: UserSettings | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let activeTimer: ReturnType<typeof setInterval> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownStatus: string | null = null;
 let currentUserId: string | null = null;
+let deviceId: string | null = null;
+
+/**
+ * Get or create a persistent device ID for this browser instance.
+ * Stored in chrome.storage.local, survives extension updates and browser restarts.
+ */
+async function getDeviceId(): Promise<string> {
+  if (deviceId) return deviceId;
+  
+  const result = await chrome.storage.local.get("bypass_device_id");
+  if (result.bypass_device_id) {
+    deviceId = result.bypass_device_id as string;
+    return deviceId;
+  }
+  
+  // Generate a new UUID for this device
+  deviceId = crypto.randomUUID();
+  await chrome.storage.local.set({ bypass_device_id: deviceId });
+  return deviceId;
+}
+
+/**
+ * Send a heartbeat for the active run to prove we're still alive.
+ * This is called every HEARTBEAT_MS while a run is active (including paused).
+ */
+async function sendHeartbeat() {
+  if (!activeRunId) return;
+  
+  try {
+    const supabase = getSupabase();
+    const device = await getDeviceId();
+    
+    await supabase
+      .from("run_requests")
+      .update({ heartbeat_at: new Date().toISOString() })
+      .eq("id", activeRunId)
+      .eq("claimed_by_device", device); // Only update if we still own it
+  } catch {
+    // Heartbeat failure is not fatal - will retry on next interval
+  }
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer) return;
+  void sendHeartbeat(); // Send immediately
+  heartbeatTimer = setInterval(() => void sendHeartbeat(), HEARTBEAT_MS);
+  // Chrome alarms as backstop for service worker wake
+  void chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  void chrome.alarms.clear(HEARTBEAT_ALARM);
+}
 
 /**
  * Reset all per-user state. Called on logout, auth change, or when a
@@ -53,10 +114,11 @@ async function resetUserState() {
   lastKnownStatus = null;
   currentUserId = null;
   
-  // Stop active polling
+  // Stop active polling and heartbeat
   stopActivePolling();
+  stopHeartbeat();
   
-  // Clear all per-user data from chrome.storage.local
+  // Clear all per-user data from chrome.storage.local (but keep device_id)
   await chrome.storage.local.remove("bypass_status");
 }
 
@@ -189,6 +251,7 @@ async function markRun(
 
 async function claimAndStartRun(run: RunRequest) {
   const supabase = getSupabase();
+  const device = await getDeviceId();
 
   await stopScrolling();
 
@@ -197,6 +260,8 @@ async function claimAndStartRun(run: RunRequest) {
     .update({
       status: "claimed",
       claimed_at: new Date().toISOString(),
+      claimed_by_device: device,
+      heartbeat_at: new Date().toISOString(),
     })
     .eq("id", run.id)
     .eq("status", "pending")
@@ -289,9 +354,7 @@ async function claimAndStartRun(run: RunRequest) {
       minWpm: typedClip.min_wpm,
       maxWpm: typedClip.max_wpm,
       mistakesEnabled: typedClip.mistakes_enabled,
-      startIndex: finalCheck?.status === "paused" 
-        ? (latest?.progress_index ?? run.progress_index ?? 0)
-        : (latest?.progress_index ?? run.progress_index ?? 0),
+      startIndex: latest?.progress_index ?? run.progress_index ?? 0,
     },
   });
 
@@ -313,6 +376,7 @@ async function claimAndStartRun(run: RunRequest) {
   }
 
   startActivePolling();
+  startHeartbeat();
 }
 
 async function handleActiveRunControl(run: RunRequest) {
@@ -345,6 +409,7 @@ async function handleActiveRunControl(run: RunRequest) {
     activeRunId = null;
     lastKnownStatus = null;
     stopActivePolling();
+    stopHeartbeat();
     await publishStatus();
   }
 }
@@ -369,6 +434,7 @@ async function finishRun(
     mode = "idle";
     lastKnownStatus = null;
     stopActivePolling();
+    stopHeartbeat();
     await publishStatus();
   }
 }
@@ -419,33 +485,94 @@ async function pollIdle() {
       return;
     }
 
-    // Resume an orphaned running/paused run after service worker restart.
-    // A run is considered orphaned if it's in an active state but hasn't been
-    // updated recently. This prevents a second browser from hijacking a run
-    // that's actively being typed by another browser instance.
-    const ORPHAN_THRESHOLD_MS = 30000; // 30 seconds - longer than active poll interval
+    // Resume a run that this browser owns after service worker restart,
+    // or take over a truly orphaned run (heartbeat stale for 30+ seconds).
+    const device = await getDeviceId();
     const orphanCutoff = new Date(Date.now() - ORPHAN_THRESHOLD_MS).toISOString();
     
-    const { data: active } = await supabase
+    // First, check for runs THIS browser owns (can always resume our own runs)
+    const { data: ownRun } = await supabase
       .from("run_requests")
       .select("*")
       .eq("user_id", session.user.id)
+      .eq("claimed_by_device", device)
       .in("status", ["running", "paused", "claimed"])
-      .lt("updated_at", orphanCutoff) // Only if NOT recently updated
       .order("updated_at", { ascending: false })
       .limit(1)
       .maybeSingle();
 
-    if (active && !activeRunId) {
-      const run = active as RunRequest;
+    if (ownRun && !activeRunId) {
+      // This browser owns this run - resume it after service worker restart
+      const run = ownRun as RunRequest;
+      activeRunId = run.id;
+      mode = run.status === "paused" ? "paused" : "typing";
+      lastKnownStatus = run.status;
       
-      // Try to atomically claim the orphaned run by updating its timestamp.
-      // If another browser just grabbed it, this will fail (row already updated).
+      // Update heartbeat to prove we're alive
+      await supabase
+        .from("run_requests")
+        .update({ heartbeat_at: new Date().toISOString() })
+        .eq("id", run.id)
+        .eq("claimed_by_device", device);
+      
+      await publishStatus();
+
+      const tabId = await getActiveTabId();
+      if (tabId != null) {
+        activeTabId = tabId;
+        const { data: clip } = await supabase
+          .from("clips")
+          .select("*")
+          .eq("id", run.clip_id)
+          .single();
+        if (clip) {
+          const typedClip = clip as Clip;
+          await sendToTabRobust(tabId, {
+            type: "TYPING_START",
+            payload: {
+              runId: run.id,
+              content: typedClip.content,
+              minWpm: typedClip.min_wpm,
+              maxWpm: typedClip.max_wpm,
+              mistakesEnabled: typedClip.mistakes_enabled,
+              startIndex: run.progress_index ?? 0,
+            },
+          });
+          if (run.status === "paused") {
+            await sendToTab(tabId, { type: "TYPING_PAUSE" });
+          }
+        }
+      }
+      startActivePolling();
+      startHeartbeat();
+      return;
+    }
+    
+    // Check for truly orphaned runs (heartbeat stale, not owned by us)
+    // These are runs where the owning browser crashed or was closed
+    const { data: orphanedRun } = await supabase
+      .from("run_requests")
+      .select("*")
+      .eq("user_id", session.user.id)
+      .in("status", ["running", "paused", "claimed"])
+      .or(`heartbeat_at.is.null,heartbeat_at.lt.${orphanCutoff}`)
+      .neq("claimed_by_device", device) // Not already ours
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (orphanedRun && !activeRunId) {
+      const run = orphanedRun as RunRequest;
+      
+      // Try to atomically claim the orphaned run
       const { data: claimed, error: claimError } = await supabase
         .from("run_requests")
-        .update({ updated_at: new Date().toISOString() })
+        .update({ 
+          claimed_by_device: device,
+          heartbeat_at: new Date().toISOString(),
+        })
         .eq("id", run.id)
-        .lt("updated_at", orphanCutoff) // Double-check it's still orphaned
+        .or(`heartbeat_at.is.null,heartbeat_at.lt.${orphanCutoff}`)
         .select("*")
         .maybeSingle();
       
@@ -486,6 +613,7 @@ async function pollIdle() {
         }
       }
       startActivePolling();
+      startHeartbeat();
       return;
     }
 
@@ -560,6 +688,7 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === IDLE_POLL_ALARM) void pollIdle();
   if (alarm.name === ACTIVE_POLL_ALARM) void pollActive();
+  if (alarm.name === HEARTBEAT_ALARM) void sendHeartbeat();
 });
 
 chrome.tabs.onActivated.addListener(() => {

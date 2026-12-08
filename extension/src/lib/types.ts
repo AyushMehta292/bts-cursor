@@ -27,6 +27,8 @@ export type RunRequest = {
   claimed_at: string | null;
   completed_at: string | null;
   updated_at: string;
+  claimed_by_device: string | null;
+  heartbeat_at: string | null;
 };
 
 export type UserSettings = {
