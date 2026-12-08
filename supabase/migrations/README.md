@@ -102,6 +102,18 @@ Device sessions expire after 30 days of inactivity using a sliding window:
 
 Security tests: `supabase/tests/test_security_definer.sql`.
 
+### 20261208_003_harden_existing_functions.sql
+
+Fixes advisor warnings that predate the device-session work (apply after 001 and 002):
+- `handle_new_user`, `rls_auto_enable`, `set_updated_at` and `touch_updated_at` are trigger-only functions; EXECUTE is revoked from `PUBLIC`, `anon` and `authenticated` (Postgres only checks EXECUTE when a trigger is created, so the triggers keep firing).
+- `start_automation` / `stop_automation` are unused leftovers that reference a table and columns that no longer exist; client EXECUTE is revoked (the functions are kept).
+- `set_updated_at` and `touch_updated_at` get a pinned `search_path`.
+- New index `run_requests_claimed_by_device_idx` on the `claimed_by_device` foreign key.
+- Own-row RLS policies on `clips`, `profiles`, `run_requests`, `user_settings` and `device_sessions` use `(select auth.uid())` (same rule, evaluated once per query). Only policies whose expression is exactly `auth.uid() = user_id` are changed.
+- `device_sessions`: `anon` loses all table privileges and `authenticated` loses DELETE, TRUNCATE, REFERENCES and TRIGGER (select/insert/update stay).
+
+Tests: `supabase/tests/test_hardening.sql`.
+
 For backward compatibility:
 - NULL `expires_at` is treated as `created_at + 30 days`
 - The `device_session_effective_expires_at()` function handles this calculation
